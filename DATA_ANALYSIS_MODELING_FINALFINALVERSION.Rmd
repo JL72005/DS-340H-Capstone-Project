@@ -1,0 +1,888 @@
+---
+title: "DS340H_FinalProject_Notebook"
+author: "Jessica Lin"
+date: "2026-11-22"
+output: html_document
+---
+
+<!--
+Layout
+  PART 1  Data cleaning and preprocessing (everything that changes the data)
+  PART 2  Exploratory analysis
+  PART 3  Modeling
+  PART 4  Model evaluation
+  PART 5  Interpretation of the final model
+-->
+
+# Setup
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(tidyverse)
+library(car)       # vif()
+library(tree)      # CART
+library(usmap)     # state maps
+library(emmeans)   # adjusted (marginal) means
+# Hmisc is also required (C-index); it is called as Hmisc:: so it does not mask dplyr
+options(scipen = 999)
+
+# Folder holding the two raw data files. Change only this line on another computer.
+data_dir <- "C:/Users/jessi/Downloads/DS 340H/Final Project"
+```
+
+# PART 1: Data cleaning and preprocessing
+
+Order of steps:
+
+1. Import the earnings data and College Scorecard
+2. Define the field-of-study groupings
+3. Recode, group, and merge
+4. Handle missingness and select columns
+5. Split into training and test sets by school
+6. Center SAT and admission rate, and impute (learned from training data only)
+7. Build the model-ready data frames
+
+## 1.1 Data imports
+
+```{r data-imports}
+# Program-level earnings data (one row per program at an institution)
+data <- read.csv(file="C:/Users/jessi/Downloads/DS 340H/Final Project/5.7.2023+HEA+Group+Program+Level+Earnings+State+Level+Data.csv",
+                 header = TRUE)
+names(data) <- tolower(names(data))   # lowercase headers so they match the Scorecard
+head(data)
+```
+
+```{r college-scorecard, message=FALSE, warning=FALSE}
+# Institution-level variables to keep from College Scorecard
+scorecard_cols <- c(
+  "UNITID", "INSTNM",
+  "ADM_RATE", "SAT_AVG", "SATMTMID", "SATVRMID", "ACTCMMID", "CCBASIC",
+  "COSTT4_A", "COSTT4_P", "TUITIONFEE_IN", "TUITIONFEE_OUT",
+  "NPT4_PUB", "NPT4_PRIV", "NPT4_PROG", "PCTPELL", "PCTFLOAN",
+  "INEXPFTE", "AVGFACSAL", "PFTFAC", "STUFACR", "ENDOWEND",
+  "PREDDEG", "HIGHDEG", "UGDS", "LOCALE", "REGION", "HBCU",
+  "DISTANCEONLY", "PAR_ED_PCT_1STGEN"
+)
+
+sc <- read_csv("C:/Users/jessi/Downloads/DS 340H/Final Project/MERGED2022_23_PP.csv",
+               col_select = any_of(scorecard_cols),
+               na = c("NA", "NULL", "PrivacySuppressed"),  # all treated as missing
+               guess_max = 10000) %>%
+  rename_with(tolower) %>%
+  # Cost and net price are split across several columns depending on the type of
+  # school; coalesce() takes the first non-missing one for each row.
+  mutate(
+    cost_attend = coalesce(costt4_a, costt4_p),
+    net_price   = coalesce(npt4_pub, npt4_priv, npt4_prog)
+  ) %>%
+  dplyr::select(-costt4_a, -costt4_p, -npt4_pub, -npt4_priv, -npt4_prog)
+```
+
+## 1.2 Field-of-study groupings
+
+Each detailed field of study is mapped to a concentration using keyword rules,
+and concentrations are then collapsed into broad groups.
+
+```{r field-of-study-classification}
+# Replace slashes and dashes with spaces, drop other punctuation, tidy whitespace
+clean_degree <- function(x) {
+  x %>%
+    str_replace_all("[/\\-\u2013\u2014]", " ") %>%
+    str_remove_all("[[:punct:]]") %>%
+    str_squish()
+}
+
+# Keyword rules: the FIRST match wins, so order matters (e.g. "nursing" must come
+# before the general "health" rule). Built from unique(field of study) in the data.
+rules <- tribble(
+  ~pattern, ~concentration,
+  "^accounting and computer",                                   "Business & Management",
+  "nursing",                                                    "Nursing",
+  "communication disorders",                                    "Health & Medical Professions",
+  "psycholog|biopsychology|cognitive science|behavioral sciences", "Psychology",
+  "^(?!.*(technolog|technician)).*engineering",                 "Engineering",
+  "religio|bible|biblical|theolog|\\bministr(y|ies)\\b|pastoral|\\bmissions?\\b|\\bmissionary\\b|philosoph|ethics", "Philosophy & Religion",
+  "health and physical education|parks|recreation|leisure|fitness", "Recreation & Fitness",
+  "movement and mind body",                                     "Health & Medical Professions",
+  "agriculture veterinary preparatory",                         "Environmental, Agriculture & Natural Resources",
+  "social work|mental and social health|human services|community organization|human development", "Social Work & Human Services",
+  "legal|dispute resolution",                                   "Legal Studies",
+  "family and consumer|housing and human|consumer",             "Family & Consumer Sciences",
+  "hospitality|culinary|cosmetology|personal and culinary|funeral", "Hospitality & Personal Services",
+  "architect|landscape|interior|environmental design|planning|historic preservation|urban studies", "Architecture & Planning",
+  "agricultur|animal sciences|plant sciences|horticultur|forestry|wildlife|fish|soil sciences|natural resources|conservation|sustainability|food science", "Environmental, Agriculture & Natural Resources",
+  "library|museolog|museum|archives",                           "Library, Museum & Archives",
+  "education|teach|curriculum|instruction|basic skills|high school", "Education",
+  "interdisciplinary|liberal arts|general studies|biological and physical|personal awareness|natural sciences|science technology and society", "Interdisciplinary & General Studies",
+  "political science|public administration|public policy|international relations|international global", "Government, Policy & International Affairs",
+  "criminal|criminology|homeland|security|law enforcement|fire protection|intelligence|military", "Criminal Justice & Public Safety",
+  "transportation",                                             "Transportation & Aviation",
+  "^(?!.*engineering).*(computer|information science|information systems|data processing|data entry|software|networking)", "Computer & Information Sciences",
+  "arts entertainment|design and applied|fine and studio|visual and performing|music|dance|drama|theatre|craft|apparel|film video|\\bart\\b", "Arts & Design",
+  "communic|journalism|media|public relations|advertising|\\bradio\\b|audiovisual", "Communication & Media",
+  "languages|linguistic|sign language",                         "Foreign Languages & Linguistics",
+  "english|literature|rhetoric|writing",                        "English & Literature",
+  "history|classical and ancient",                              "History",
+  "biolog|biochem|bioinformatics|biomath|cell|genetics|microbiolog|neuroscience|zoology|botany|ecology|physiology|biotechnology|immunology|biophysics", "Biological Sciences",
+  "health|medical|allied|clinical|pharmac|dental|dietetics|nutrition|rehabilitation|somatic|ophthalmic|alternative|radiolog|gerontology|veterinary", "Health & Medical Professions",
+  "chemistry|physics|geolog|earth sciences|geosciences|astronomy|atmospheric|meteorolog|physical science|materials sciences|marine sciences|science technologies", "Physical & Earth Sciences",
+  "mathematic|statistic|operations research|systems science",   "Mathematics & Statistics",
+  "construction|building",                                      "Engineering Technology & Skilled Trades",
+  "accounting|financ|business|marketing|management|entrepreneur|sales|merchandising|insurance|real estate|human resources", "Business & Management",
+  "sociology|anthropology|archeology|economics|geography|area studies|ethnic|cultural|diversity|gender|social sciences|peace studies", "Social Sciences",
+  "technolog|technician|maintenance|repair|installers|carpenter|plumbing|mason|woodworking|metal working|mechanic|equipment|drafting|energy systems|mining|petroleum|precision|quality control", "Engineering Technology & Skilled Trades"
+)
+
+# Run each unique study name (lowercased) through the rules
+assign_concentration <- function(x) {
+  u   <- unique(x)
+  lab <- map_chr(str_to_lower(u), \(one) {
+    hit <- rules$concentration[str_detect(one, rules$pattern)]
+    if (length(hit) > 0) hit[1] else "Other / Unclassified"
+  })
+  unname(lab[match(x, u)])
+}
+
+# Broad groups. Anything not listed (interdisciplinary, unclassified) becomes "Other".
+stem_list   <- c("Engineering", "Computer & Information Sciences", "Biological Sciences",
+                 "Physical & Earth Sciences", "Mathematics & Statistics")
+
+health_list <- c("Nursing", "Health & Medical Professions")
+
+hum_list    <- c("History", "English & Literature", "Foreign Languages & Linguistics",
+                 "Philosophy & Religion", "Arts & Design", "Communication & Media",
+                 "Psychology", "Social Sciences", "Government, Policy & International Affairs",
+                 "Social Work & Human Services", "Education")
+
+biz_list    <- c("Business & Management", "Engineering Technology & Skilled Trades",
+                 "Transportation & Aviation", "Hospitality & Personal Services",
+                 "Criminal Justice & Public Safety", "Environmental, Agriculture & Natural Resources",
+                 "Architecture & Planning", "Legal Studies", "Recreation & Fitness",
+                 "Family & Consumer Sciences", "Library, Museum & Archives")
+```
+
+## 1.3 Recode, group, and merge
+```{r data-cleaning}
+data_c <- data %>%
+  rename(med_earn            = median.earnings.four.years.after.graduation,  # outcome
+         study               = field.of.study,
+         degree_type         = type.of.credential,
+         num_students_in_med = number.of.students.in.earnings.cohort) %>%
+  mutate(
+    # shorter labels for institutional sector
+    sector = as.factor(case_when(
+      sector == "Public"              ~ "pub",
+      sector == "Private, nonprofit"  ~ "pnp",
+      sector == "Private, for-profit" ~ "pfp",
+      TRUE ~ sector
+    )),
+    # shorter labels for credential type
+    degree_type_c = as.factor(case_when(
+      degree_type == "Bachelor's Degree"                    ~ "bachelors",
+      degree_type == "Associate's Degree"                   ~ "associates",
+      degree_type == "Undergraduate Certificate or Diploma" ~ "undergrad",
+      TRUE ~ degree_type
+    )),
+    # detailed field of study -> concentration
+    study_clean   = clean_degree(study),
+    concentration = as.factor(assign_concentration(study_clean))
+  ) %>%
+  # drop code columns and intermediate text columns
+  dplyr::select(-any_of(c("cipcode", "opeid6", "main", "degree_type", "study", "study_clean"))) %>%
+  # attach institution characteristics (many programs per institution)
+  left_join(sc, by = "unitid", relationship = "many-to-one") %>%
+  dplyr::select(-unitid, -instnm) %>%
+  mutate(
+    # earnings arrive as text such as "$45,000"; strip "$" and "," then convert
+    med_earn = as.numeric(gsub("[$,]", "", med_earn)),
+    # concentration -> broad group (STEM is listed first, so it is the reference level)
+    study_group = case_when(
+      concentration %in% stem_list   ~ "STEM",
+      concentration %in% health_list ~ "Health",
+      concentration %in% hum_list    ~ "Humanities",
+      concentration %in% biz_list    ~ "Business & Other",
+      TRUE                           ~ "Other"
+    ),
+    study_group = factor(study_group,
+                         levels = c("STEM", "Health", "Business & Other", "Humanities", "Other"))
+  )
+
+head(data_c)
+unique(data_c$concentration)
+write_csv(data_c, "merged_pre_clean_data.csv") #merged data
+```
+
+## 1.4 Missingness and column selection
+
+```{r missingness}
+# Count and percentage of missing values for every column
+miss_table <- function(df) {
+  df %>%
+    dplyr::summarise(across(everything(), list(
+      n   = ~ sum(is.na(.x)),
+      pct = ~ round(100 * mean(is.na(.x)), 1)
+    ))) %>%
+    pivot_longer(everything(),
+                 names_to = c("variable", ".value"),
+                 names_pattern = "(.*)_(n|pct)$") %>%
+    arrange(desc(n)) %>%
+    print(n = Inf)
+}
+
+miss_table(data_c)
+```
+
+```{r handle-missingness}
+model_data <- data_c %>%
+  # 1. drop variables that are 100% missing in this Scorecard file
+  dplyr::select(-any_of(c("satmtmid", "satvrmid", "actcmmid", "ccbasic",
+                          "locale", "hbcu", "par_ed_pct_1stgen"))) %>%
+  # 2. drop programs whose school never matched the Scorecard
+  dplyr::filter(!is.na(region)) %>%
+  # 3. drop endowment (sparse) and tuition (redundant with cost_attend / net_price)
+  dplyr::select(-endowend, -tuitionfee_in, -tuitionfee_out) %>%
+  # 4. drop rows with no cost data (~1%, earnings within ~4% of the rest)
+  drop_na(cost_attend, net_price) %>%
+  # 5. set categorical types; identifier = one label per school, used for splitting
+  mutate(region       = factor(region),
+         distanceonly = factor(distanceonly),
+         state        = factor(state),
+         sector       = factor(sector),
+         identifier   = paste(institution, state)) %>%
+  # 6. drop columns that overlap with the selected predictors
+  dplyr::select(-preddeg, -highdeg, -concentration) %>%
+  # 7. readable names (used everywhere from here on)
+  rename(academic_spend        = inexpfte,     # instructional spending per FTE student
+         num_undergrads        = ugds,
+         gen_field_of_study    = study_group,
+         student_faculty_ratio = stufacr,
+         average_faculty_salary = avgfacsal)
+
+# Variables with missing values that will be imputed after the split
+impute_vars <- c("pftfac", "average_faculty_salary", "student_faculty_ratio",
+                 "academic_spend", "pctpell", "pctfloan")
+
+# 8. every other column (except SAT and admission rate, handled below) must be complete
+required_vars <- setdiff(names(model_data), c(impute_vars, "sat_avg", "adm_rate"))
+model_data <- model_data %>% drop_na(all_of(required_vars)) %>% droplevels()
+```
+
+## 1.5 Training / test split
+The split is by **school**, not by row, so that programs from one institution
+never appear in both sets. It happens before centering and imputation so the test
+set has no influence on those values.
+
+```{r train-test-split}
+set.seed(2027)
+schools   <- unique(model_data$identifier)
+train_sch <- sample(schools, floor(0.8 * length(schools)))   # 80% of schools
+train_raw <- filter(model_data, identifier %in% train_sch)
+test_raw  <- filter(model_data, !identifier %in% train_sch)
+stopifnot(length(intersect(train_raw$identifier, test_raw$identifier)) == 0)
+```
+
+## 1.6 SAT / admission rate centering and imputation
+
+**How SAT scores are transformed.** SAT scores are *mean-centered*, not fully
+standardized: the mean is subtracted, but we do not divide by the standard
+deviation.
+
+- `sat_c = sat_avg - sat_mean`, where `sat_mean` comes from the training data only
+- Schools with no reported SAT get `sat_c = 0` and `has_sat = FALSE`
+- `sat_c` therefore stays in SAT points: its coefficient is the change in earnings
+  per 1 point (for the reference field of study, given the `sat_c` interaction)
+- The `has_sat` term lets schools without a score differ from a school with an
+  average score, so the filled-in 0 is not treated as a real average
+
+Admission rate (`adm_c`, `has_adm`) is handled the same way.
+
+**Other missing values** are filled with the training median for schools of the
+same sector and degree type. If that group has no value, the overall training
+median is used. Rows are weighted as programs, so schools with more programs count
+more toward the means and medians.
+
+```{r preprocessing}
+# ---- Values learned from the TRAINING data only ----
+# Means used for centering (each row is a program; missing scores are ignored)
+sat_mean <- mean(train_raw$sat_avg, na.rm = TRUE)
+adm_mean <- mean(train_raw$adm_rate, na.rm = TRUE)
+
+# Medians by sector x degree type
+medians <- train_raw %>%
+  group_by(sector, degree_type_c) %>%
+  summarise(across(all_of(impute_vars), ~ median(.x, na.rm = TRUE),
+                   .names = "imp_{.col}"), .groups = "drop")
+
+# Overall medians, for groups absent from training or entirely missing
+fallback <- vapply(train_raw[impute_vars], median, numeric(1), na.rm = TRUE)
+stopifnot(is.finite(sat_mean), is.finite(adm_mean), all(is.finite(fallback)))
+
+# ---- Apply the same training values to both sets ----
+preprocess <- function(df) {
+  df <- df %>%
+    left_join(medians, by = c("sector", "degree_type_c")) %>%
+    mutate(
+      has_sat = !is.na(sat_avg),                    # was a score reported?
+      # Center at the training mean, then express in units of 100 SAT points.
+# Schools with no reported score are set to 0 and flagged by has_sat = FALSE.
+sat_c = replace_na((sat_avg - sat_mean) / 100, 0),  # center, then missing -> 0 sat avg is each school vs sat-mean which is mean of the sample 
+      has_adm = !is.na(adm_rate),
+      adm_c   = replace_na(adm_rate - adm_mean, 0)
+    )
+  # own value if present, else group median, else overall median
+  for (v in impute_vars) {
+    df[[v]] <- coalesce(df[[v]], df[[paste0("imp_", v)]], fallback[[v]])
+  }
+  # drop helper columns and the uncentered originals
+  df %>% dplyr::select(-starts_with("imp_"), -sat_avg, -adm_rate)
+}
+
+train <- preprocess(train_raw)
+test  <- preprocess(test_raw)
+
+# Combined cleaned data (used for the maps and export)
+model_data2 <- bind_rows(train, test)
+stopifnot(!anyNA(model_data2))
+nrow(train) / nrow(model_data2)   # share of rows in training
+write_csv(model_data2, "condensed_dataset2.csv") #actual clean data used for train and test
+```
+
+## 1.7 Model-ready data frames
+```{r model-ready-data}
+# Remove identifiers so they are not used as predictors
+train_m <- train %>% dplyr::select(-institution, -state, -identifier) %>% droplevels()
+test_m  <- test  %>% dplyr::select(-institution, -state, -identifier)
+
+# Reference categories: private for-profit and associate's degree
+train_m <- train_m %>% mutate(sector        = relevel(sector, "pfp"),
+                              degree_type_c = relevel(degree_type_c, "associates"))
+
+# Give test factors the same levels as training; stop if a new level appears
+for (v in names(train_m)[vapply(train_m, is.factor, logical(1))]) {
+  unseen <- setdiff(unique(as.character(test_m[[v]])), levels(train_m[[v]]))
+  if (length(unseen)) stop("Unseen test levels in ", v, ": ", paste(unseen, collapse = ", "))
+  test_m[[v]] <- factor(test_m[[v]], levels = levels(train_m[[v]]))
+}
+```
+
+# PART 2: Exploratory analysis -- see Rshiny app for more
+## Rshiny app data
+```{r create rshiny dataset}
+library(dplyr)
+library(tidyr)
+library(readr)
+
+app_data <- data_c %>%
+  filter(!is.na(region)) %>%
+  mutate(
+    region = factor(region),
+    distanceonly = factor(distanceonly),
+    state = factor(state),
+    sector = factor(sector),
+    identifier = paste(institution, state),
+    concentration = as.character(concentration)
+  ) %>%
+  rename(
+    academic_spend = inexpfte,
+    num_undergrads = ugds,
+    gen_field_of_study = study_group,
+    student_faculty_ratio = stufacr,
+    average_faculty_salary = avgfacsal
+  ) %>%
+  dplyr::select(
+    identifier,
+    institution,
+    state,
+    region,
+    sector,
+    concentration,
+    gen_field_of_study,
+    degree_type_c,
+    med_earn,
+    num_students_in_med,
+    average_faculty_salary,
+    sat_avg,
+    academic_spend,
+    student_faculty_ratio,
+    num_undergrads
+  )
+write_csv(app_data, "shiny_dataset.csv")
+```
+## Institutional sector maps
+```{r institutional-sector-maps}
+# ---- Calculate institutional sector proportions by state ----
+sector_state <- model_data2 %>%
+  distinct(identifier, state, sector) %>%
+  count(state, sector) %>%
+  pivot_wider(
+    names_from = sector,
+    names_expand = TRUE,
+    values_from = n,
+    values_fill = 0
+  ) %>%
+  mutate(
+    total = pub + pnp + pfp,
+    public_prop = pub / total,
+    nonprofit_prop = pnp / total,
+    forprofit_prop = pfp / total,
+    public_private_ratio = pub / (pnp + pfp)
+  ) %>%
+  as.data.frame()
+
+# ---- Function to generate individual maps ----
+make_sector_map <- function(variable, title) {
+  plot_usmap(
+    regions = "states",
+    data = sector_state,
+    values = variable,
+    color = "white"
+  ) +
+    scale_fill_gradient(
+      low = "#F7FBFF",
+      high = "#08519C",
+      limits = c(0, 1),
+      breaks = seq(0, 1, 0.25),
+      labels = scales::percent,
+      name = "Proportion of Institutions",
+      na.value = "grey85"
+    ) +
+    labs(title = title) +
+    guides(
+      fill = guide_colorbar(
+        title.position = "top",
+        title.hjust = 0.5,
+        barwidth = grid::unit(8, "cm"),
+        barheight = grid::unit(0.4, "cm")
+      )
+    ) +
+    theme_void() +
+    theme(
+      legend.position = "bottom",
+      legend.title = element_text(size = 11),
+      legend.text = element_text(size = 10),
+      plot.title = element_text(
+        hjust = 0.5,
+        face = "bold",
+        size = 16
+      ),
+      plot.margin = ggplot2::margin(10, 10, 10, 10)
+    )
+}
+
+# ---- Public institutions ----
+p1 <- make_sector_map(
+  "public_prop", "Public Institutions"
+)
+p1
+
+# ---- Private nonprofit institutions ----
+p2 <- make_sector_map(
+  "nonprofit_prop", "Private Nonprofit Institutions"
+)
+p2
+
+# ---- Private for-profit institutions ----
+p3 <- make_sector_map(
+  "forprofit_prop", "Private For-profit Institutions"
+)
+p3
+```
+## Quantitative Scatterplots data via showmydata
+```{r taking all quantitative values out of the model_data2 datatable}
+#creating table with only quantiative predictors and income
+quantitative_vals <- model_data2 %>%
+  dplyr::select(where(is.numeric))
+write_csv(quantitative_vals, "quantitative_predictors.csv")
+```
+## Exploratory interaction plots
+```{r exploratory-interaction-plots}
+# Field of study x degree type (categorical x categorical); cells with n >= 20
+train_m %>%
+  group_by(gen_field_of_study, degree_type_c) %>%
+  dplyr::summarise(mean_earn = mean(med_earn), n = n(), .groups = "drop") %>%
+  dplyr::filter(n >= 20) %>%
+  ggplot(aes(x = degree_type_c, y = mean_earn,
+             color = gen_field_of_study, group = gen_field_of_study)) +
+  geom_point() + geom_line()
+
+# Field of study x centered SAT (categorical x continuous), schools reporting SAT only
+train_m %>%
+  dplyr::filter(has_sat) %>%
+  ggplot(aes(x = sat_c, y = med_earn, color = gen_field_of_study)) +
+  geom_point(alpha = 0.05) +
+  geom_smooth(method = "lm", se = FALSE)
+```
+
+# PART 3: Modeling
+
+## Multiple linear regression
+```{r multiple-linear-regression}
+# Full model, used to check multicollinearity
+base <- lm(med_earn ~ ., data = train_m)
+car::vif(base)
+
+# Remove cost_attend because of multicollinearity, then re-check
+train_m1 <- train_m %>%
+  dplyr::select(-cost_attend)
+test_m1 <- test_m %>%
+  dplyr::select(-cost_attend)
+
+base2 <- lm(med_earn ~ ., data = train_m1)
+car::vif(base2)
+
+# Candidate interaction effects
+# Major x degree type: since there are some degrees that lend themselves to higher education and therefore a different median salary right out of college 
+m_degree <- update(base2, . ~ . + gen_field_of_study:degree_type_c)
+# Major x SAT: the two could be related
+m_sat <- update(base2, . ~ . + gen_field_of_study:sat_c)
+# Degree type x sector: a degree could have a different outcome whether someone attends a private or public school
+m_sector <- update(base2, . ~ . + degree_type_c:sector)
+```
+
+### Individual interaction tests
+```{r individual-interaction-tests}
+anova(base2, m_degree)
+anova(base2, m_sat)
+anova(base2, m_sector)
+```
+
+### Sequential interaction tests
+```{r sequential-interaction-tests}
+# Start with the SAT interaction model fitted above
+m_seq_sat <- m_sat
+
+# Add second strongest interaction: degree and study group
+m_seq_degree <- update(m_seq_sat, . ~ . + gen_field_of_study:degree_type_c)
+
+# Add third strongest interaction: degree and sector
+m_all <- update(m_seq_degree, . ~ . + degree_type_c:sector)
+
+# Sequential partial F-tests
+anova(base2, m_seq_sat, m_seq_degree, m_all)
+```
+
+### BIC model selection
+```{r bic-model-selection}
+# Backward stepwise regression using BIC
+m_bic <- step(m_all,
+              direction = "backward",
+              k = log(nobs(m_all)),
+              trace = 0)
+
+summary(m_bic)
+formula(m_bic)
+```
+
+## CART
+```{r cart}
+set.seed(2027)
+CART <- tree(med_earn~.,data=train_m1) #sat mean is 1195.698 for the trainig sample #106160 is the mean yearly salary for entire sample
+plot(CART)
+text(CART, pretty=1)
+```
+
+# PART 4: Model evaluation
+## Training and test performance
+```{r training-and-test-performance}
+# Metrics for one model on one dataset
+eval_metrics <- function(actual, pred, model_name) {
+  stopifnot(length(actual) == length(pred), all(is.finite(pred)))
+  tibble(model = model_name,
+         MAE = mean(abs(actual - pred)),
+         C_index = unname(Hmisc::rcorr.cens(pred, actual)["C Index"]),
+         RMSE = sqrt(mean((actual - pred)^2)),
+         R2 = 1 - sum((actual - pred)^2) / sum((actual - mean(actual))^2))
+}
+# Evaluate both models on a dataset
+evaluate_models <- function(df, dataset) {
+  bind_rows(
+    eval_metrics(df$med_earn, predict(m_bic, newdata = df), "MLR"),
+    eval_metrics(df$med_earn, predict(CART, newdata = df), "CART")
+  ) %>% mutate(Dataset = dataset, .before = 1)
+}
+
+combined_results <- bind_rows(evaluate_models(train_m1, "Training"),
+                              evaluate_models(test_m1, "Test"))
+combined_results
+
+performance_table <- combined_results %>%
+  pivot_longer(c(MAE, C_index, RMSE, R2), names_to = "Metric", values_to = "Value") %>%
+  pivot_wider(names_from = c(model, Dataset), values_from = Value) %>%
+  dplyr::select(Metric, MLR_Training, MLR_Test, CART_Training, CART_Test)
+knitr::kable(performance_table, digits = 3)
+```
+
+# PART 5: Interpretation of the final model
+## Coefficients
+```{r interpretation-of-the-final-mlr-model}
+coef_table <- data.frame(
+  Predictor = names(coef(m_bic)),
+  Coefficient = unname(coef(m_bic))
+)
+
+knitr::kable(
+  coef_table,
+  digits = 3,
+  caption = "Estimated Coefficients of the Final MLR Model",
+  format.args = list(scientific = FALSE, big.mark = ",")
+)
+```
+
+## Overall predictor importance via Partial R^2 
+### Fitting Models
+```{r overall-predictor-importance}
+# Remove sector
+red_sector <- update(m_bic, . ~ . - sector
+                     - degree_type_c:sector)
+
+# Remove number of students
+red_students <- update(m_bic, . ~ . - num_students_in_med)
+
+# Remove degree type
+red_degree <- update(m_bic, . ~ . - degree_type_c
+                     - degree_type_c:gen_field_of_study
+                     - degree_type_c:sector)
+
+# Remove Pell Grant proportion
+red_pell <- update(m_bic, . ~ . - pctpell)
+
+# Remove instructional expenditure
+red_exp <- update(m_bic, . ~ . - academic_spend)
+
+# Remove average faculty salary
+red_salary <- update(m_bic, . ~ . - avgfacsal)
+
+# Remove region
+red_region <- update(m_bic, . ~ . - region)
+
+# Remove distance-only status
+red_distance <- update(m_bic, . ~ . - distanceonly)
+
+# Remove SAT
+red_sat <- update(m_bic, . ~ . - sat_c
+                  - gen_field_of_study:sat_c)
+
+# Remove field of study
+red_study <- update(m_bic, . ~ . - gen_field_of_study
+                    - gen_field_of_study:sat_c
+                    - degree_type_c:gen_field_of_study)
+```
+### Getting RSS for each model
+```{r rss}
+# Full model RSS
+RSS_full <- sum(residuals(m_bic)^2)
+
+# Reduced model RSS
+RSS_sector   <- sum(residuals(red_sector)^2)
+RSS_students <- sum(residuals(red_students)^2)
+RSS_degree   <- sum(residuals(red_degree)^2)
+RSS_pell     <- sum(residuals(red_pell)^2)
+RSS_exp      <- sum(residuals(red_exp)^2)
+RSS_salary   <- sum(residuals(red_salary)^2)
+RSS_region   <- sum(residuals(red_region)^2)
+RSS_distance <- sum(residuals(red_distance)^2)
+RSS_sat      <- sum(residuals(red_sat)^2)
+RSS_study    <- sum(residuals(red_study)^2)
+```
+### Calculating R^2 Partial 
+```{r partial-r2}
+importance <- data.frame(
+  Predictor = c(
+    "Institutional Sector",
+    "Number of Students",
+    "Degree Type",
+    "Pell Grant Proportion",
+    "Instructional Expenditure",
+    "Average Faculty Salary",
+    "Region",
+    "Distance Only",
+    "SAT Score",
+    "Field of Study"
+  ),
+
+  RSS_reduced = c(
+    RSS_sector,
+    RSS_students,
+    RSS_degree,
+    RSS_pell,
+    RSS_exp,
+    RSS_salary,
+    RSS_region,
+    RSS_distance,
+    RSS_sat,
+    RSS_study
+  )
+) %>%
+  mutate(
+    RSS_full = RSS_full,
+    RSS_difference = RSS_reduced - RSS_full,
+    Partial_R2 = RSS_difference / RSS_reduced
+  ) %>%
+  arrange(desc(Partial_R2))
+importance
+```
+### Visualizing this Importance
+```{r importance-plot}
+ggplot(importance,
+       aes(x = reorder(Predictor, Partial_R2),
+           y = Partial_R2)) +
+  geom_col(fill = "steelblue") +
+  geom_text(
+    aes(label = scales::percent(Partial_R2, accuracy = 0.1)),
+    hjust = -0.15,
+    size = 3.5
+  ) +
+  coord_flip() +
+  scale_y_continuous(
+    labels = scales::percent,
+    expand = expansion(mult = c(0, 0.2))
+  ) +
+  labs(
+    x = NULL,
+    y = "Partial R²",
+    title = "Relative Importance of Earnings Predictors"
+  ) +
+  theme_minimal()
+```
+```{r f-statistics}
+# Partial F statistic for each removed predictor
+F_sector   <- anova(red_sector, m_bic)$F[2]
+F_students <- anova(red_students, m_bic)$F[2]
+F_degree   <- anova(red_degree, m_bic)$F[2]
+F_pell     <- anova(red_pell, m_bic)$F[2]
+F_exp      <- anova(red_exp, m_bic)$F[2]
+F_salary   <- anova(red_salary, m_bic)$F[2]
+F_region   <- anova(red_region, m_bic)$F[2]
+F_distance <- anova(red_distance, m_bic)$F[2]
+F_sat      <- anova(red_sat, m_bic)$F[2]
+F_study    <- anova(red_study, m_bic)$F[2]
+F_statistic = c(
+  F_sector,
+  F_students,
+  F_degree,
+  F_pell,
+  F_exp,
+  F_salary,
+  F_region,
+  F_distance,
+  F_sat,
+  F_study
+)
+
+# listed in the same order as above, then matched to the table by name
+names(F_statistic) <- c("Institutional Sector", "Number of Students", "Degree Type",
+                        "Pell Grant Proportion", "Instructional Expenditure",
+                        "Average Faculty Salary", "Region", "Distance Only",
+                        "SAT Score", "Field of Study")
+importance$F_statistic <- unname(F_statistic[importance$Predictor])
+knitr::kable(importance, digits = 4)
+```
+
+## Degree differences by field
+```{r degree-differences-by-field}
+# Adjusted means: account for the other predictors in the model
+emm_degree <- emmeans(
+  m_bic,
+  ~ degree_type_c | gen_field_of_study
+)
+
+emm_degree
+#plotting data
+degree_plot_data <- as.data.frame(emm_degree)
+
+ggplot(degree_plot_data,
+       aes(x = degree_type_c,
+           y = emmean,
+           color = gen_field_of_study,
+           group = gen_field_of_study)) +
+  geom_point(size = 3) +
+  geom_line(linewidth = 1) +
+  geom_errorbar(
+    aes(ymin = lower.CL, ymax = upper.CL),
+    width = 0.08
+  ) +
+  geom_text(
+    data = degree_plot_data %>%
+      filter(degree_type_c == "bachelors"),
+    aes(label = gen_field_of_study),
+    hjust = -0.15,
+    size = 3.5,
+    fontface = "bold"
+  ) +
+  scale_x_discrete(
+    limits = c("undergrad", "associates", "bachelors"),
+    labels = c("Certificate/Diploma", "Associate's", "Bachelor's"),
+    expand = expansion(add = c(0.4, 1.3))
+  ) +
+  scale_y_continuous(labels = scales::dollar) +
+  labs(
+    x = "Degree Type",
+    y = "Adjusted Median Earnings",
+    title = "Earnings by Degree Type and Field of Study"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "none",
+    plot.title = element_text(face = "bold")
+  )
+```
+## Sector differences by degree
+```{r sector-differences-by-degree}
+emm_sector <- emmeans(
+  m_bic,
+  ~ sector | degree_type_c
+)
+
+emm_sector
+
+#plotting data
+sector_plot_data <- as.data.frame(emm_sector) %>%
+  mutate(
+    sector = dplyr::recode(
+      sector,
+      pfp = "Private For-profit",
+      pnp = "Private Nonprofit",
+      pub = "Public"
+    )
+  )
+
+ggplot(sector_plot_data,
+       aes(x = degree_type_c,
+           y = emmean,
+           color = sector,
+           group = sector)) +
+  geom_point(size = 3) +
+  geom_line(linewidth = 1) +
+  geom_errorbar(
+    aes(ymin = lower.CL, ymax = upper.CL),
+    width = 0.1
+  ) +
+  geom_text(
+    data = sector_plot_data %>%
+      filter(degree_type_c == "bachelors"),
+    aes(label = sector),
+    hjust = -0.15,
+    size = 3.5,
+    fontface = "bold"
+  ) +
+  scale_x_discrete(
+    limits = c("undergrad", "associates", "bachelors"),
+    labels = c(
+      undergrad = "Certificate/Diploma",
+      associates = "Associate's",
+      bachelors = "Bachelor's"
+    ),
+    expand = expansion(add = c(0.4, 1.5))
+  ) +
+  scale_y_continuous(labels = scales::dollar) +
+  labs(
+    x = "Degree Type",
+    y = "Adjusted Median Earnings",
+    title = "Earnings by Institutional Sector and Degree Type"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "none",
+    plot.title = element_text(face = "bold")
+  )
+```
